@@ -45,6 +45,7 @@ class Model(BaseHTTPRequestHandler):
                         "type": "function_call",
                         "id": "synthetic-goal-tool",
                         "call_id": "synthetic-goal-call",
+                        "namespace": "goals",
                         "name": "update_goal",
                         "arguments": '{"status":"blocked"}',
                     },
@@ -302,6 +303,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             and item.get("call_id") == "synthetic-goal-call"
         ]
         self.assertEqual(len(outputs), 1)
+        self.assertTrue(outputs[0].startswith("{"), outputs[0])
         self.assertEqual(json.loads(outputs[0])["goal"]["status"], "blocked")
         return thread_id, old
 
