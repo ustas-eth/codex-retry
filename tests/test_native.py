@@ -9,6 +9,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from codex_retry.recovery import recover, snapshot
 from codex_retry.rpc import AppServer, RPCError
@@ -525,10 +526,11 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
 
             app.request = request
             runner = Runner()
-            await runner.inspect(app, thread_id)
-            self.assertEqual(calls.count("thread/turns/list"), 1)
-            calls.clear()
-            await runner.inspect(app, thread_id)
+            with patch("codex_retry.recovery.monotonic", side_effect=[0, 90]):
+                await runner.inspect(app, thread_id)
+                self.assertEqual(calls.count("thread/turns/list"), 1)
+                calls.clear()
+                await runner.inspect(app, thread_id)
             self.assertEqual(calls, ["thread/read"])
             self.assertEqual(len(self.backend.requests), 2)
 

@@ -127,9 +127,11 @@ the selected policy.
 
 History reads request only the latest turn's metadata. For legacy histories,
 Codex can still reconstruct the full rollout before returning that small page.
-Recovery reuses its initial inspection and retains a fresh check before changing
-the thread. Unchanged idle legacy reads are cached for up to 60 seconds and
-invalidated by thread notifications; pending retries always read fresh history.
+For idle legacy threads on a Unix socket, the runner checks the local file's
+metadata on each scan. After a successful turn it can reuse the result for up
+to an hour while both the file and thread metadata stay unchanged. Other idle
+legacy results expire after a minute. Thread notifications invalidate the cache.
+Pending retries and the final check before recovery always read fresh history.
 Idle status alone does not prove success. Older servers without turn pagination
 require full-history responses, which can exceed the 16 MiB response limit.
 History timeouts and other read failures are logged and defer recovery.
