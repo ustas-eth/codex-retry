@@ -9,6 +9,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 from codex_retry.recovery import recover, snapshot
 from codex_retry.rpc import AppServer, RPCError
@@ -45,6 +46,7 @@ class Model(BaseHTTPRequestHandler):
                         "type": "function_call",
                         "id": "synthetic-goal-tool",
                         "call_id": "synthetic-goal-call",
+                        "namespace": "goals",
                         "name": "update_goal",
                         "arguments": '{"status":"blocked"}',
                     },
@@ -302,6 +304,7 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
             and item.get("call_id") == "synthetic-goal-call"
         ]
         self.assertEqual(len(outputs), 1)
+        self.assertTrue(outputs[0].startswith("{"), outputs[0])
         self.assertEqual(json.loads(outputs[0])["goal"]["status"], "blocked")
         return thread_id, old
 
@@ -523,10 +526,11 @@ class NativeTests(unittest.IsolatedAsyncioTestCase):
 
             app.request = request
             runner = Runner()
-            await runner.inspect(app, thread_id)
-            self.assertEqual(calls.count("thread/turns/list"), 1)
-            calls.clear()
-            await runner.inspect(app, thread_id)
+            with patch("codex_retry.recovery.monotonic", side_effect=[0, 90]):
+                await runner.inspect(app, thread_id)
+                self.assertEqual(calls.count("thread/turns/list"), 1)
+                calls.clear()
+                await runner.inspect(app, thread_id)
             self.assertEqual(calls, ["thread/read"])
             self.assertEqual(len(self.backend.requests), 2)
 

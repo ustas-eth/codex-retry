@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import stat
 from dataclasses import dataclass
+from time import monotonic
 
 from .rpc import RPCError
 
@@ -59,6 +62,17 @@ class Snapshot:
         return isinstance(message, str) and message.strip() == CAPACITY_MESSAGE
 
 
+def _rollout_stamp(path):
+    """Detect same-second changes without reading the transcript."""
+    try:
+        info = os.stat(path)
+    except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 async def snapshot(app, thread_id, *, active_turn=False, legacy_cache=None, timing=None):
     result = await app.request("thread/read", {"threadId": thread_id, "includeTurns": False})
     thread = result["thread"]
@@ -67,18 +81,31 @@ async def snapshot(app, thread_id, *, active_turn=False, legacy_cache=None, timi
     status = thread["status"]["type"]
     if status not in {"notLoaded", "idle", "systemError", "active"}:
         raise RuntimeError(f"unknown thread status: {status}")
-    now = asyncio.get_running_loop().time()
-    stamp = (thread.get("updatedAt"), thread.get("recencyAt"), thread.get("path"))
-    cacheable = legacy_cache is not None and status == "idle" and stamp[0] is not None
-    if cacheable and thread_id in legacy_cache:
-        previous, expires, cached = legacy_cache[thread_id]
-        if previous == stamp and now < expires:
-            return cached
+    legacy = thread.get("historyMode") == "legacy"
+    cacheable = (
+        legacy_cache is not None and status == "idle" and thread.get("updatedAt") is not None
+    )
+    if cacheable:
+        now = monotonic()
+        path = thread.get("path")
+        file_stamp = None
+        if (
+            legacy
+            and app.endpoint.startswith("unix://")
+            and isinstance(path, str)
+            and os.path.isabs(path)
+        ):
+            # Sample before the RPC. A write during the read must invalidate the next scan.
+            file_stamp = await asyncio.to_thread(_rollout_stamp, path)
+        stamp = (thread["updatedAt"], thread.get("recencyAt"), path, legacy, file_stamp)
+        if thread_id in legacy_cache:
+            previous, expires, cached = legacy_cache[thread_id]
+            if previous == stamp and now < expires:
+                return cached
     if legacy_cache is not None:
         legacy_cache.pop(thread_id, None)
     if status == "active" and not active_turn:
         return Snapshot(status, None)
-    legacy = thread.get("historyMode") == "legacy"
     started = asyncio.get_running_loop().time()
     if timing is not None:
         timing.history_reads += 1
@@ -114,9 +141,10 @@ async def snapshot(app, thread_id, *, active_turn=False, legacy_cache=None, timi
         raise RuntimeError("invalid latest turn")
     result = Snapshot(status, turn)
     if legacy and cacheable:
-        # Timestamps have second precision. Expire even unchanged metadata so
-        # missed notifications cannot conceal a second turn in that same second.
-        legacy_cache[thread_id] = (stamp, now + 60, result)
+        # Server timestamps alone have second precision. Keep a short fallback
+        # unless a local file corroborates the last successful turn.
+        verified = file_stamp is not None and turn and turn.get("status") == "completed"
+        legacy_cache[thread_id] = (stamp, now + (3600 if verified else 60), result)
     return result
 
 

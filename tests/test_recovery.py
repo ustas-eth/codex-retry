@@ -1,7 +1,10 @@
 import asyncio
 import copy
+import tempfile
 import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 from codex_retry.recovery import CAPACITY_MESSAGE, ControlStopped, Snapshot, recover, snapshot
 from codex_retry.rpc import RPCError
@@ -20,6 +23,7 @@ def failed(turn_id="old", code="serverOverloaded"):
 
 
 class FakeApp:
+    endpoint = "unix://"
     timeout = 0.001
 
     def __init__(self):
@@ -61,6 +65,8 @@ class FakeApp:
                 "thread": {
                     "status": {"type": thread["status"]},
                     "historyMode": thread.get("historyMode", "paginated"),
+                    "path": thread.get("path"),
+                    "recencyAt": thread.get("recencyAt"),
                     "updatedAt": thread.get("updatedAt"),
                     "turns": [copy.deepcopy(thread["turn"])] if params.get("includeTurns") else [],
                 }
@@ -335,6 +341,77 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.app.calls.clear()
         await snapshot(self.app, "one", legacy_cache=cache)
         self.assertTrue(any(params.get("includeTurns") for _, params in self.app.calls))
+
+    def local_legacy(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "rollout.jsonl"
+        path.write_bytes(b"old")
+        self.app.threads["one"].update(
+            status="idle",
+            historyMode="legacy",
+            updatedAt=1,
+            turn=self.app.next_turn,
+            path=str(path),
+        )
+        return path
+
+    async def test_idle_local_success_skips_replays_until_hourly_recheck(self):
+        self.local_legacy()
+        cache = {}
+        with patch("codex_retry.recovery.monotonic", side_effect=[0, 90, 3599, 3600]):
+            for _ in range(4):
+                await snapshot(self.app, "one", legacy_cache=cache)
+        calls = [method for method, _ in self.app.calls]
+        self.assertEqual(calls.count("thread/read"), 4)
+        self.assertEqual(calls.count("thread/turns/list"), 2)
+
+    async def test_same_second_append_or_replacement_exposes_failure(self):
+        for operation in ("append", "replace", "remove"):
+            with self.subTest(operation=operation):
+                path = self.local_legacy()
+                cache = {}
+                await snapshot(self.app, "one", legacy_cache=cache)
+                if operation == "append":
+                    with path.open("ab") as stream:
+                        stream.write(b"more")
+                elif operation == "replace":
+                    other = path.with_suffix(".new")
+                    other.write_bytes(b"new")
+                    other.replace(path)
+                else:
+                    path.unlink()
+                self.app.threads["one"]["turn"] = failed()
+                self.assertTrue(
+                    (await snapshot(self.app, "one", legacy_cache=cache)).capacity_failed
+                )
+
+    async def test_write_during_history_read_invalidates_next_scan(self):
+        path = self.local_legacy()
+        original = self.app.request
+
+        async def request(method, params):
+            result = await original(method, params)
+            if method == "thread/turns/list":
+                path.write_bytes(b"changed")
+                self.app.threads["one"]["turn"] = failed()
+            return result
+
+        self.app.request = request
+        cache = {}
+        self.assertFalse((await snapshot(self.app, "one", legacy_cache=cache)).capacity_failed)
+        self.assertTrue((await snapshot(self.app, "one", legacy_cache=cache)).capacity_failed)
+
+    async def test_remote_paths_are_never_probed_and_keep_short_expiry(self):
+        self.local_legacy()
+        self.app.endpoint = "wss://example.invalid"
+        cache = {}
+        with (
+            patch("codex_retry.recovery.monotonic", side_effect=[0, 60]),
+            patch("codex_retry.recovery._rollout_stamp") as probe,
+        ):
+            await snapshot(self.app, "one", legacy_cache=cache)
+            self.app.threads["one"]["turn"] = failed()
+            self.assertTrue((await snapshot(self.app, "one", legacy_cache=cache)).capacity_failed)
+            probe.assert_not_called()
 
     async def test_goal_activation_clamped_by_budget_still_retries_execution(self):
         self.app.threads["one"]["goal"] = {"status": "blocked", "tokensUsed": 50}
